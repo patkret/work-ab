@@ -8,8 +8,10 @@ using Rezerwo.Finance.Weeks;
 namespace Rezerwo.Api.Rooms;
 
 [ApiController, Route("rooms")]
-public class RoomsController(Db db) : ControllerBase
+public class RoomsController(Db db, TimeProvider time) : ControllerBase
 {
+    private static readonly TimeSpan FinanceWeekStartTime = TimeSpan.FromHours(6);
+
     [HttpGet]
     public async Task<IEnumerable<Room>> List(
         [FromQuery] int? officeId,
@@ -17,11 +19,39 @@ public class RoomsController(Db db) : ControllerBase
     )
     {
         await using var c = db.Open();
-        var rows = await c.QueryAsync<RoomRow>(
-            "SELECT id,office_id,name,capacity,hourly_rate_minor,equipment,is_active "
-                + "FROM rooms WHERE (@officeId IS NULL OR office_id=@officeId) AND is_active=1",
-            new { officeId }
-        );
+        var rows = (
+            await c.QueryAsync<RoomRow>(
+                "SELECT r.id,r.office_id,r.name,r.capacity,r.hourly_rate_minor,r.equipment,"
+                    + "r.is_active,o.time_zone FROM rooms r JOIN offices o ON o.id=r.office_id "
+                    + "WHERE (@officeId IS NULL OR r.office_id=@officeId) AND r.is_active=1",
+                new { officeId }
+            )
+        ).ToList();
+
+        var now = time.GetUtcNow();
+        var counts = new Dictionary<int, int>();
+        foreach (var office in rows.GroupBy(r => (r.office_id, r.time_zone)))
+        {
+            var (start, end) = FinanceWeekBounds(
+                now,
+                TimeZoneInfo.FindSystemTimeZoneById(office.Key.time_zone)
+            );
+            var officeCounts = await c.QueryAsync<RoomCountRow>(
+                "SELECT b.room_id,COUNT(*) booking_count FROM bookings b JOIN rooms r ON r.id=b.room_id "
+                    + "WHERE r.office_id=@office AND b.status='confirmed' "
+                    + "AND b.starts_at_utc >= @start AND b.starts_at_utc < @end "
+                    + "GROUP BY b.room_id",
+                new
+                {
+                    office = office.Key.office_id,
+                    start = start.UtcDateTime,
+                    end = end.UtcDateTime,
+                }
+            );
+            foreach (var row in officeCounts)
+                counts[row.room_id] = row.booking_count;
+        }
+
         return rows.Select(r => new
             {
                 r,
@@ -39,8 +69,34 @@ public class RoomsController(Db db) : ControllerBase
                 r.r.capacity,
                 r.r.hourly_rate_minor,
                 r.Equipment.Length > 0 ? r.Equipment : null,
-                r.r.is_active != 0
+                r.r.is_active != 0,
+                counts.GetValueOrDefault(r.r.id)
             ));
+    }
+
+    // Finance week (OpenWiki week-policy, finance-week): from Monday 06:00 office-local time
+    // (inclusive) to the following Monday 06:00 office-local time (exclusive). The bounds are
+    // built as local wall-clock times and converted to UTC separately, so a DST change during
+    // the week does not move the 06:00 boundary.
+    private static (DateTimeOffset Start, DateTimeOffset End) FinanceWeekBounds(
+        DateTimeOffset now,
+        TimeZoneInfo zone
+    )
+    {
+        var local = TimeZoneInfo.ConvertTime(now, zone).DateTime;
+        var daysSinceMonday = ((int)local.DayOfWeek - (int)DayOfWeek.Monday + 7) % 7;
+        var start = local.Date.AddDays(-daysSinceMonday) + FinanceWeekStartTime;
+        if (start > local)
+            start = start.AddDays(-7); // Monday 00:00-05:59 belongs to the previous week.
+        var end = start.AddDays(7);
+        return (
+            new DateTimeOffset(
+                TimeZoneInfo.ConvertTimeToUtc(DateTime.SpecifyKind(start, DateTimeKind.Unspecified), zone)
+            ),
+            new DateTimeOffset(
+                TimeZoneInfo.ConvertTimeToUtc(DateTime.SpecifyKind(end, DateTimeKind.Unspecified), zone)
+            )
+        );
     }
 
     [HttpGet("{id:int}/availability")]
@@ -82,5 +138,8 @@ file sealed record RoomRow(
     int capacity,
     int hourly_rate_minor,
     string? equipment,
-    int is_active
+    int is_active,
+    string time_zone
 );
+
+file sealed record RoomCountRow(int room_id, int booking_count);
